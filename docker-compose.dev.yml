@@ -1,0 +1,15 @@
+# Development override for instant 1-second hot reload without rebuilding Docker or resetting Cloudflare Tunnel:
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile tunnel up -d taxsaathi
+services:
+  taxsaathi:
+    volumes:
+      - taxsaathi_data:/app/data
+      - ./src:/app/src
+      - ./knowledge_base:/app/knowledge_base
+    entrypoint:
+      - sh
+      - -c
+      - >
+        mkdir -p /app/data/exports &&
+        python scripts/index_knowledge_base.py --if-needed &&
+        exec uvicorn taxsaathi.main:app --host 0.0.0.0 --port $${PORT:-8000} --reload --proxy-headers --forwarded-allow-ips="*"

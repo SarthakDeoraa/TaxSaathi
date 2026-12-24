@@ -1,0 +1,53 @@
+services:
+  taxsaathi:
+    build: .
+    container_name: taxsaathi
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "8000:8000"
+    volumes:
+      - taxsaathi_data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # Optional: Free Cloudflare HTTPS tunnel for Meta WhatsApp Webhook testing:
+  #   docker compose --profile tunnel up --build
+  cloudflared:
+    image: cloudflare/cloudflared:2025.4.0
+    container_name: taxsaathi-tunnel
+    profiles: ["tunnel"]
+    command: tunnel --no-autoupdate --url http://taxsaathi:8000
+    depends_on:
+      taxsaathi:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Optional: Dedicated PostgreSQL 16 database for multi-replica / production setups:
+  #   Set DATABASE_URL=postgresql+psycopg://taxsaathi:taxsaathi@postgres:5432/taxsaathi in .env
+  #   and run: docker compose --profile postgres up --build
+  postgres:
+    image: postgres:16-alpine
+    container_name: taxsaathi-postgres
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-taxsaathi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-taxsaathi}
+      POSTGRES_DB: ${POSTGRES_DB:-taxsaathi}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-taxsaathi} -d ${POSTGRES_DB:-taxsaathi}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  taxsaathi_data:
+  postgres_data:

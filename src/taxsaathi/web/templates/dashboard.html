@@ -1,0 +1,146 @@
+{% extends "base.html" %}
+{% block title %}TaxSaathi — CA / Admin Review Dashboard{% endblock %}
+
+{% block content %}
+<div class="space-y-8">
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <div>
+      <h1 class="text-2xl font-bold text-slate-800">CA / Admin Review Dashboard</h1>
+      <p class="text-sm text-slate-600">Monitor active LangGraph WhatsApp sessions, ITR-3 / AIS-mismatch escalations, unanswered TAX_DOUBT queries, and official CBDT ITR-4 JSON logs.</p>
+    </div>
+    <a href="/api/v1/graph/mermaid" target="_blank" class="bg-indigo-700 text-white px-3 py-1.5 rounded-lg text-xs font-semibold hover:bg-indigo-800">View LangGraph Topology</a>
+  </div>
+
+  <!-- Escalation Queue -->
+  <section class="bg-white rounded-xl shadow-sm border border-slate-200 p-5">
+    <h2 class="text-lg font-semibold text-slate-800 mb-3">Escalations Queue (ITR-3 / AIS Mismatch / TAX_DOUBT)</h2>
+    {% if escalations %}
+    <div class="overflow-x-auto">
+      <table class="w-full text-sm text-left">
+        <thead class="bg-slate-50 text-slate-600 uppercase text-xs">
+          <tr>
+            <th class="px-3 py-2">ID</th>
+            <th class="px-3 py-2">Rider</th>
+            <th class="px-3 py-2">Type</th>
+            <th class="px-3 py-2">Summary</th>
+            <th class="px-3 py-2">Status</th>
+            <th class="px-3 py-2">Action</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-100">
+          {% for c in escalations %}
+          <tr>
+            <td class="px-3 py-2 font-mono">#{{ c.id }}</td>
+            <td class="px-3 py-2 font-mono">{{ c.phone_masked }}</td>
+            <td class="px-3 py-2"><span class="px-2 py-0.5 rounded text-xs font-medium bg-amber-100 text-amber-800">{{ c.case_type }}</span></td>
+            <td class="px-3 py-2">{{ c.summary }}</td>
+            <td class="px-3 py-2">
+              {% if c.status == 'OPEN' %}
+                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-rose-100 text-rose-800">OPEN</span>
+              {% else %}
+                <span class="px-2 py-0.5 rounded text-xs font-semibold bg-emerald-100 text-emerald-800">RESOLVED</span>
+              {% endif %}
+            </td>
+            <td class="px-3 py-2">
+              {% if c.status == 'OPEN' %}
+              <form method="post" action="/dashboard/escalations/{{ c.id }}/resolve" class="flex gap-1">
+                <input name="resolution_note" placeholder="CA note..." class="border rounded px-2 py-1 text-xs" required />
+                <button class="bg-teal-700 text-white px-2 py-1 rounded text-xs hover:bg-teal-800">Resolve</button>
+              </form>
+              {% else %}
+              <span class="text-xs text-slate-500">{{ c.resolution_note }}</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="text-sm text-slate-500">No escalations yet.</p>
+    {% endif %}
+  </section>
+
+  <!-- Active FSM Sessions -->
+  <section class="bg-white rounded-xl shadow-sm border border-slate-200 p-5">
+    <h2 class="text-lg font-semibold text-slate-800 mb-3">Active WhatsApp FSM Sessions</h2>
+    {% if sessions %}
+    <div class="overflow-x-auto">
+      <table class="w-full text-sm text-left">
+        <thead class="bg-slate-50 text-slate-600 uppercase text-xs">
+          <tr>
+            <th class="px-3 py-2">Rider (Masked)</th>
+            <th class="px-3 py-2">FSM State</th>
+            <th class="px-3 py-2">Sub-Step</th>
+            <th class="px-3 py-2">Lang</th>
+            <th class="px-3 py-2">Platform</th>
+            <th class="px-3 py-2">Gross (₹)</th>
+            <th class="px-3 py-2">TDS (₹)</th>
+            <th class="px-3 py-2">Updated</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-100">
+          {% for s in sessions %}
+          <tr>
+            <td class="px-3 py-2 font-mono">{{ s.phone_masked }}</td>
+            <td class="px-3 py-2 font-mono text-xs">{{ s.state }}</td>
+            <td class="px-3 py-2 text-xs text-slate-600">{{ s.sub_step }}</td>
+            <td class="px-3 py-2">{{ s.language }}</td>
+            <td class="px-3 py-2">{{ s.platform }}</td>
+            <td class="px-3 py-2">{{ "{:,}".format(s.gross) }}</td>
+            <td class="px-3 py-2">{{ "{:,}".format(s.tds) }}</td>
+            <td class="px-3 py-2 text-xs text-slate-500">{{ s.updated_at }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="text-sm text-slate-500">No active sessions yet. Start a conversation in the <a href="/simulator" class="text-teal-700 underline">WhatsApp Simulator</a>.</p>
+    {% endif %}
+  </section>
+
+  <!-- Generated Exports / Acknowledgements -->
+  <section class="bg-white rounded-xl shadow-sm border border-slate-200 p-5">
+    <h2 class="text-lg font-semibold text-slate-800 mb-3">Generated ITR-4 JSON &amp; Acknowledgement Logs</h2>
+    {% if exports %}
+    <div class="overflow-x-auto">
+      <table class="w-full text-sm text-left">
+        <thead class="bg-slate-50 text-slate-600 uppercase text-xs">
+          <tr>
+            <th class="px-3 py-2">Rider</th>
+            <th class="px-3 py-2">PAN</th>
+            <th class="px-3 py-2">AY</th>
+            <th class="px-3 py-2">Mode</th>
+            <th class="px-3 py-2">Refund Due (₹)</th>
+            <th class="px-3 py-2">Ack No</th>
+            <th class="px-3 py-2">Artifact</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-100">
+          {% for e in exports %}
+          <tr>
+            <td class="px-3 py-2 font-mono">{{ e.phone_masked }}</td>
+            <td class="px-3 py-2 font-mono">{{ e.pan_masked }}</td>
+            <td class="px-3 py-2">{{ e.assessment_year }}</td>
+            <td class="px-3 py-2"><span class="px-2 py-0.5 rounded text-xs bg-teal-100 text-teal-800">{{ e.eri_mode }}</span></td>
+            <td class="px-3 py-2 font-semibold text-emerald-700">₹{{ "{:,}".format(e.refund_due) }}</td>
+            <td class="px-3 py-2 font-mono text-xs">{{ e.acknowledgement_no or "Zero-OTP JSON Export" }}</td>
+            <td class="px-3 py-2">
+              {% if e.download_url %}
+                <a href="{{ e.download_url }}" class="text-xs font-semibold text-teal-700 hover:underline">Download JSON</a>
+              {% else %}
+                <span class="text-xs text-slate-400">Expired / Deleted</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="text-sm text-slate-500">No ITR-4 JSON exports generated yet.</p>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

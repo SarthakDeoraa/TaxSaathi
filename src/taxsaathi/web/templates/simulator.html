@@ -1,0 +1,144 @@
+{% extends "base.html" %}
+{% block title %}TaxSaathi — Local WhatsApp Simulator{% endblock %}
+
+{% block content %}
+<div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+  <!-- Mobile WhatsApp Chat Frame -->
+  <div class="lg:col-span-2 bg-white rounded-2xl shadow-md border border-slate-200 overflow-hidden flex flex-col h-[78vh]">
+    <div class="bg-[#075E54] text-white px-4 py-3 flex items-center justify-between">
+      <div>
+        <div class="font-semibold">TaxSaathi Bot (Local Simulator)</div>
+        <div class="text-xs text-teal-100">Zero-OTP ITR-4 Assistant • Tap buttons or ask any tax doubt mid-flow</div>
+      </div>
+      <div class="flex items-center gap-2 text-xs">
+        <label for="phone-input">Phone:</label>
+        <input id="phone-input" value="{{ default_phone }}" class="bg-teal-900 text-white px-2 py-1 rounded w-32 font-mono text-xs" />
+      </div>
+    </div>
+
+    <div id="chat-log" class="flex-1 overflow-y-auto p-4 space-y-3 bg-[#ECE5DD]">
+      <div class="text-center text-xs text-slate-600 bg-white/80 rounded-full px-3 py-1 inline-block mx-auto">
+        Send "Hi" to begin, or test mid-flow doubts like "Swiggy ne 20% TDS kyun kaata?"
+      </div>
+    </div>
+
+    <form id="chat-form" class="p-3 bg-slate-100 border-t border-slate-200 flex gap-2 items-center">
+      <input id="file-input" type="file" accept=".pdf,.png,.jpg,.jpeg,.ogg,.mp3,.m4a" class="text-xs w-44" />
+      <input id="text-input" type="text" placeholder="Type message or send 'Hi'..." class="flex-1 rounded-full border border-slate-300 px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-teal-600" />
+      <button type="submit" class="bg-[#075E54] text-white px-4 py-2 rounded-full text-sm font-medium hover:bg-teal-900">Send</button>
+    </form>
+  </div>
+
+  <!-- Live FSM & RAG Inspector -->
+  <div class="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 space-y-4 h-fit">
+    <h2 class="font-bold text-slate-800">Live Engine Inspector</h2>
+    <div class="space-y-2 text-sm">
+      <div class="flex justify-between"><span class="text-slate-500">FSM State:</span><span id="insp-state" class="font-mono text-xs bg-slate-100 px-2 py-0.5 rounded">-</span></div>
+      <div class="flex justify-between"><span class="text-slate-500">Sub-Step:</span><span id="insp-sub" class="font-mono text-xs bg-slate-100 px-2 py-0.5 rounded">-</span></div>
+      <div class="flex justify-between"><span class="text-slate-500">Last Intent:</span><span id="insp-intent" class="font-mono text-xs bg-teal-100 text-teal-800 px-2 py-0.5 rounded">-</span></div>
+      <div class="flex justify-between"><span class="text-slate-500">Orchestrator:</span><span id="insp-orch" class="font-mono text-xs bg-indigo-100 text-indigo-800 px-2 py-0.5 rounded">langgraph</span></div>
+      <div class="flex justify-between"><span class="text-slate-500">Gemini Calls (Turn):</span><span id="insp-llm" class="font-mono text-xs bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded">0</span></div>
+    </div>
+    <div id="download-box" class="hidden border-t pt-3 space-y-2">
+      <div class="text-xs font-semibold uppercase text-slate-500">Generated Artifacts</div>
+      <a id="dl-json" href="#" class="block text-center bg-teal-700 text-white py-2 px-3 rounded-lg text-sm font-medium hover:bg-teal-800">Download ITR-4 JSON</a>
+      <a id="dl-pdf" href="#" class="block text-center bg-slate-800 text-white py-2 px-3 rounded-lg text-sm font-medium hover:bg-slate-900">Download 5-Step Handoff PDF</a>
+    </div>
+    <div class="border-t pt-3 space-y-2">
+      <div class="text-xs font-semibold uppercase text-slate-500">Quick Test Prompts</div>
+      <div class="flex flex-wrap gap-1.5">
+        <button type="button" onclick="sendQuick('Hi')" class="text-xs bg-slate-100 hover:bg-slate-200 px-2.5 py-1 rounded-full">Hi (Start)</button>
+        <button type="button" onclick="sendQuick('Swiggy ne 20% TDS kyun kaata?')" class="text-xs bg-amber-100 hover:bg-amber-200 px-2.5 py-1 rounded-full">20% TDS Doubt</button>
+        <button type="button" onclick="sendQuick('Do I need GST under 20 lakh?')" class="text-xs bg-amber-100 hover:bg-amber-200 px-2.5 py-1 rounded-full">GST Doubt</button>
+        <button type="button" onclick="sendQuick('DELETE MY DATA')" class="text-xs bg-rose-100 hover:bg-rose-200 text-rose-800 px-2.5 py-1 rounded-full">DELETE MY DATA</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const chatLog = document.getElementById('chat-log');
+const form = document.getElementById('chat-form');
+const textInput = document.getElementById('text-input');
+const fileInput = document.getElementById('file-input');
+const phoneInput = document.getElementById('phone-input');
+
+function appendUserBubble(msg) {
+  const div = document.createElement('div');
+  div.className = 'flex justify-end';
+  div.innerHTML = `<div class="bg-[#DCF8C6] text-slate-900 rounded-xl px-3.5 py-2 max-w-[80%] text-sm shadow-sm whitespace-pre-wrap"></div>`;
+  div.firstChild.textContent = msg;
+  chatLog.appendChild(div);
+  chatLog.scrollTop = chatLog.scrollHeight;
+}
+
+function appendBotBubble(data) {
+  const wrap = document.createElement('div');
+  wrap.className = 'flex flex-col items-start space-y-1.5';
+  const bubble = document.createElement('div');
+  bubble.className = 'bg-white text-slate-900 rounded-xl px-3.5 py-2.5 max-w-[85%] text-sm shadow-sm whitespace-pre-wrap';
+  bubble.textContent = data.text;
+  wrap.appendChild(bubble);
+
+  if (data.buttons && data.buttons.length) {
+    const row = document.createElement('div');
+    row.className = 'flex flex-wrap gap-2';
+    data.buttons.forEach(b => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'bg-white border border-teal-600 text-teal-800 hover:bg-teal-50 px-3 py-1.5 rounded-full text-xs font-semibold shadow-sm';
+      btn.textContent = b.title;
+      btn.onclick = () => sendMessage('', b.id, b.title);
+      row.appendChild(btn);
+    });
+    wrap.appendChild(row);
+  }
+  chatLog.appendChild(wrap);
+  chatLog.scrollTop = chatLog.scrollHeight;
+
+  document.getElementById('insp-state').textContent = data.state;
+  document.getElementById('insp-sub').textContent = data.sub_step;
+  document.getElementById('insp-intent').textContent = data.intent;
+  if (data.metadata) {
+    if (data.metadata.orchestrator) document.getElementById('insp-orch').textContent = data.metadata.orchestrator;
+    if (data.metadata.llm_calls_this_turn !== undefined) document.getElementById('insp-llm').textContent = data.metadata.llm_calls_this_turn;
+  }
+
+  if (data.json_download_url || data.pdf_download_url) {
+    document.getElementById('download-box').classList.remove('hidden');
+    if (data.json_download_url) document.getElementById('dl-json').href = data.json_download_url;
+    if (data.pdf_download_url) document.getElementById('dl-pdf').href = data.pdf_download_url;
+  }
+}
+
+async function sendMessage(text, buttonId = '', displayLabel = '') {
+  const fd = new FormData();
+  fd.append('phone_number', phoneInput.value);
+  fd.append('text', text);
+  fd.append('button_id', buttonId);
+  if (fileInput.files.length > 0) {
+    fd.append('file', fileInput.files[0]);
+    appendUserBubble(`[Uploaded: ${fileInput.files[0].name}] ${text}`.trim());
+  } else {
+    appendUserBubble(displayLabel || text);
+  }
+
+  textInput.value = '';
+  fileInput.value = '';
+
+  const resp = await fetch('/simulator/send', { method: 'POST', body: fd });
+  const data = await resp.json();
+  appendBotBubble(data);
+}
+
+function sendQuick(msg) {
+  sendMessage(msg);
+}
+
+form.addEventListener('submit', (e) => {
+  e.preventDefault();
+  if (!textInput.value.trim() && fileInput.files.length === 0) return;
+  sendMessage(textInput.value.trim());
+});
+</script>
+{% endblock %}
