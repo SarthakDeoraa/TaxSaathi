@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import threading
+import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, TypedDict
 
@@ -12,6 +15,8 @@ class EphemeralMedia:
     data: bytes
     mime_type: str
     filename: str | None = None
+    created_at: float = field(default_factory=time.monotonic)
+    attempts: int = 0
 
 
 @dataclass
@@ -25,46 +30,86 @@ class EphemeralBrainScratchpad:
 
 
 class EphemeralMediaStore:
-    """Holds binary PDF/image/audio bytes only for the duration of a single graph turn."""
+    """Thread-safe, TTL-bounded in-memory store for turn media, scratchpads, and pending encrypted PDFs."""
 
-    def __init__(self) -> None:
+    def __init__(self, pending_ttl_seconds: float = 900.0, max_pending_pdfs: int = 128) -> None:
+        self._lock = threading.Lock()
+        self._pending_ttl = pending_ttl_seconds
+        self._max_pending = max_pending_pdfs
         self._items: dict[str, EphemeralMedia] = {}
         self._scratchpads: dict[str, EphemeralBrainScratchpad] = {}
-        self._pending_encrypted_pdfs: dict[str, EphemeralMedia] = {}
+        self._pending_encrypted_pdfs: OrderedDict[str, EphemeralMedia] = OrderedDict()
+
+    def purge_expired(self) -> int:
+        now = time.monotonic()
+        cutoff = now - self._pending_ttl
+        removed = 0
+        with self._lock:
+            expired_phones = [
+                phone for phone, media in self._pending_encrypted_pdfs.items() if media.created_at < cutoff
+            ]
+            for phone in expired_phones:
+                self._pending_encrypted_pdfs.pop(phone, None)
+                removed += 1
+            expired_items = [ref for ref, media in self._items.items() if media.created_at < cutoff]
+            for ref in expired_items:
+                self._items.pop(ref, None)
+                removed += 1
+        return removed
 
     def put_pending_pdf(self, phone: str, media: EphemeralMedia) -> None:
-        self._pending_encrypted_pdfs[phone] = media
+        with self._lock:
+            self._pending_encrypted_pdfs[phone] = media
+            self._pending_encrypted_pdfs.move_to_end(phone)
+            while len(self._pending_encrypted_pdfs) > self._max_pending:
+                self._pending_encrypted_pdfs.popitem(last=False)
 
     def pop_pending_pdf(self, phone: str) -> EphemeralMedia | None:
-        return self._pending_encrypted_pdfs.pop(phone, None)
+        with self._lock:
+            media = self._pending_encrypted_pdfs.pop(phone, None)
+            if media is not None and (time.monotonic() - media.created_at) > self._pending_ttl:
+                return None
+            return media
 
     def has_pending_pdf(self, phone: str) -> bool:
-        return phone in self._pending_encrypted_pdfs
+        with self._lock:
+            media = self._pending_encrypted_pdfs.get(phone)
+            if media is None:
+                return False
+            if (time.monotonic() - media.created_at) > self._pending_ttl:
+                self._pending_encrypted_pdfs.pop(phone, None)
+                return False
+            return True
 
     def put(self, data: bytes, mime_type: str, filename: str | None = None) -> str:
         ref_id = uuid.uuid4().hex
-        self._items[ref_id] = EphemeralMedia(data=data, mime_type=mime_type, filename=filename)
+        with self._lock:
+            self._items[ref_id] = EphemeralMedia(data=data, mime_type=mime_type, filename=filename)
         return ref_id
 
     def pop(self, ref_id: str | None) -> EphemeralMedia | None:
         if not ref_id:
             return None
-        return self._items.pop(ref_id, None)
+        with self._lock:
+            return self._items.pop(ref_id, None)
 
     def create_scratchpad(self) -> str:
         run_id = uuid.uuid4().hex
-        self._scratchpads[run_id] = EphemeralBrainScratchpad()
+        with self._lock:
+            self._scratchpads[run_id] = EphemeralBrainScratchpad()
         return run_id
 
     def get_scratchpad(self, run_id: str | None) -> EphemeralBrainScratchpad | None:
         if not run_id:
             return None
-        return self._scratchpads.get(run_id)
+        with self._lock:
+            return self._scratchpads.get(run_id)
 
     def pop_scratchpad(self, run_id: str | None) -> EphemeralBrainScratchpad | None:
         if not run_id:
             return None
-        return self._scratchpads.pop(run_id, None)
+        with self._lock:
+            return self._scratchpads.pop(run_id, None)
 
 
 class TaxSaathiState(TypedDict, total=False):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -15,12 +16,34 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+META_MEDIA_HOST_SUFFIXES = (".fbsbx.com", ".fbcdn.net", ".whatsapp.net", ".facebook.com")
+
+
+def is_allowed_meta_media_url(url: str) -> bool:
+    """Verify media download URL is HTTPS and hosted on an official Meta CDN domain."""
+    parsed = urlparse(url)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    return any(host.endswith(suffix) and len(host) > len(suffix) for suffix in META_MEDIA_HOST_SUFFIXES)
+
 
 class WhatsAppCloudClient:
     """Sends WhatsApp messages/documents and downloads incoming voice/PDF/image media."""
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
+        self._http_client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(timeout=20.0)
+        return self._http_client
+
+    async def aclose(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+            self._http_client = None
 
     @property
     def is_configured(self) -> bool:
@@ -120,8 +143,8 @@ class WhatsAppCloudClient:
             "typing_indicator": {"type": "text"},
         }
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
-                await client.post(self._messages_url, headers=self._headers, json=payload)
+            client = self._get_client()
+            await client.post(self._messages_url, headers=self._headers, json=payload, timeout=8.0)
         except Exception as exc:
             logger.debug("WhatsApp typing indicator skipped: %s", exc)
 
@@ -131,8 +154,8 @@ class WhatsAppCloudClient:
             return
         payload = self.build_message_payload(to=to, body=body, buttons=None)
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                await client.post(self._messages_url, headers=self._headers, json=payload)
+            client = self._get_client()
+            await client.post(self._messages_url, headers=self._headers, json=payload, timeout=10.0)
         except Exception as exc:
             logger.error("WhatsApp fallback send failed: %s", exc)
 
@@ -143,37 +166,47 @@ class WhatsAppCloudClient:
             return
 
         payload = self.build_message_payload(to=to, body=reply.text, buttons=reply.buttons)
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post(self._messages_url, headers=self._headers, json=payload)
-            if resp.status_code >= 400:
-                logger.error("WhatsApp send failed (%s): %s", resp.status_code, resp.text)
+        client = self._get_client()
+        resp = await client.post(self._messages_url, headers=self._headers, json=payload, timeout=15.0)
+        if resp.status_code >= 400:
+            logger.error("WhatsApp send failed (%s): %s", resp.status_code, resp.text)
 
-            # Send native PDF attachment (Summary + 5-Step Handoff PDF or Mock ITR-V PDF)
-            if reply.document_url and reply.document_filename and reply.document_filename.endswith(".pdf"):
-                doc_payload = self.build_document_payload(
-                    to=to,
-                    link=reply.document_url,
-                    filename=reply.document_filename,
-                    caption="TaxSaathi ITR-4 Summary & 5-Step Portal Handoff Guide",
-                )
-                doc_resp = await client.post(self._messages_url, headers=self._headers, json=doc_payload)
-                if doc_resp.status_code >= 400:
-                    logger.error("WhatsApp PDF send failed (%s): %s", doc_resp.status_code, doc_resp.text)
+        # Send native PDF attachment (Summary + 5-Step Handoff PDF or Mock ITR-V PDF)
+        if reply.document_url and reply.document_filename and reply.document_filename.endswith(".pdf"):
+            doc_payload = self.build_document_payload(
+                to=to,
+                link=reply.document_url,
+                filename=reply.document_filename,
+                caption="TaxSaathi ITR-4 Summary & 5-Step Portal Handoff Guide",
+            )
+            doc_resp = await client.post(self._messages_url, headers=self._headers, json=doc_payload, timeout=15.0)
+            if doc_resp.status_code >= 400:
+                logger.error("WhatsApp PDF send failed (%s): %s", doc_resp.status_code, doc_resp.text)
 
     async def download_media(self, media_id: str) -> tuple[bytes, str] | None:
-        """Fetch media URL from Meta Graph API and download binary content (audio/PDF/image)."""
+        """Fetch media URL from Meta Graph API and download binary content with size & host checks."""
         if not self.is_configured:
             return None
         meta_url = f"https://graph.facebook.com/{self.settings.whatsapp_api_version}/{media_id}"
         headers = {"Authorization": f"Bearer {self.settings.whatsapp_token}"}
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            info_resp = await client.get(meta_url, headers=headers)
-            info_resp.raise_for_status()
-            info = info_resp.json()
-            dl_url = info.get("url")
-            mime = info.get("mime_type", "application/octet-stream")
-            if not dl_url:
-                return None
-            file_resp = await client.get(dl_url, headers=headers)
+        max_bytes = self.settings.max_upload_bytes
+        client = self._get_client()
+
+        info_resp = await client.get(meta_url, headers=headers, timeout=15.0)
+        info_resp.raise_for_status()
+        info = info_resp.json()
+        dl_url = info.get("url")
+        mime = info.get("mime_type", "application/octet-stream")
+        if not dl_url or not is_allowed_meta_media_url(dl_url):
+            logger.warning("Rejected unexpected media download URL for media_id=%s", media_id)
+            return None
+
+        buf = bytearray()
+        async with client.stream("GET", dl_url, headers=headers, timeout=20.0) as file_resp:
             file_resp.raise_for_status()
-            return file_resp.content, mime
+            async for chunk in file_resp.aiter_bytes():
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    logger.warning("Aborted WhatsApp media download >%d bytes for media_id=%s", max_bytes, media_id)
+                    return None
+        return bytes(buf), mime

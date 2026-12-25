@@ -1,10 +1,20 @@
 """Application configuration loaded from environment variables."""
 
+import logging
+import secrets
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
+
+_INSECURE_SIGNING_DEFAULTS = {
+    "",
+    "dev-insecure-signing-secret-change-me",
+    "change-me-in-production-dev-secret",
+}
 
 
 class Settings(BaseSettings):
@@ -27,6 +37,7 @@ class Settings(BaseSettings):
     whatsapp_verify_token: str = "taxsaathi-dev-verify-token"
     whatsapp_app_secret: str = ""
     whatsapp_api_version: str = "v22.0"
+    allow_unsigned_webhooks: bool = False
 
     # ERI mode
     eri_mode: Literal["json_export", "mock"] = "json_export"
@@ -43,14 +54,32 @@ class Settings(BaseSettings):
     public_base_url: str = ""
     export_signing_secret: str = "dev-insecure-signing-secret-change-me"
     export_link_ttl_seconds: int = 86400
+    allowed_host_suffixes: tuple[str, ...] = (
+        "localhost",
+        "127.0.0.1",
+        "testserver",
+        ".trycloudflare.com",
+        ".onrender.com",
+    )
 
-    # Optional CA/Admin Dashboard HTTP Basic Auth (recommended when exposed publicly)
+    # Admin / Simulator security & upload/rate limits
     dashboard_username: str = "admin"
     dashboard_password: str = ""
+    enable_simulator: bool = True
+    max_upload_bytes: int = 10 * 1024 * 1024  # 10 MB max for PDFs, images, audio
+    rate_limit_per_minute: int = 45
 
     # RAG thresholds
     rag_min_confidence: float = 0.35
     rag_top_k: int = 3
+
+    def model_post_init(self, __context: object) -> None:
+        if self.export_signing_secret.strip() in _INSECURE_SIGNING_DEFAULTS:
+            self.export_signing_secret = secrets.token_urlsafe(32)
+            logger.warning(
+                "EXPORT_SIGNING_SECRET was unset or using a public placeholder; "
+                "generated an ephemeral 32-byte signing key for this process."
+            )
 
     def ensure_dirs(self) -> None:
         """Create local runtime directories if they do not exist."""

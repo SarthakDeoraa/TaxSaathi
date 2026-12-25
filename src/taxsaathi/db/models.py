@@ -38,6 +38,7 @@ class EscalationCase(Base):
     __tablename__ = "escalation_cases"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    phone_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
     phone_masked: Mapped[str] = mapped_column(String(32))
     case_type: Mapped[str] = mapped_column(String(32))  # ITR3_COMPLEX | AIS_MISMATCH | TAX_DOUBT
     summary: Mapped[str] = mapped_column(Text)
@@ -52,6 +53,7 @@ class ExportRecord(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     token: Mapped[str] = mapped_column(String(256), unique=True, index=True)
+    phone_hash: Mapped[str] = mapped_column(String(64), default="", index=True)
     phone_masked: Mapped[str] = mapped_column(String(32))
     pan_masked: Mapped[str] = mapped_column(String(16))
     assessment_year: Mapped[str] = mapped_column(String(16), default="2026-27")

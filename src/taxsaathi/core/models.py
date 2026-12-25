@@ -10,9 +10,15 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 PAN_REGEX = re.compile(r"^[A-Z]{5}[0-9]{4}[A-Z]$")
-TAN_REGEX = re.compile(r"^[A-Z]{4}[0-9]{5}[A-Z]$")
+CBDT_TAN_PREFIXES = (
+    "HYD|VPN|BBN|BPL|JBP|CHE|CMB|MRI|DEL|CAL|MRT|AHM|BRD|RKT|SRT|BLR|AGR|KNP|"
+    "CHN|TVD|ALD|LKN|MUM|NGP|AMR|JLD|PTL|RTK|KLP|NSK|PNE|PTN|RCH|JDH|JPR|SHL"
+)
+TAN_REGEX = re.compile(rf"^(?:{CBDT_TAN_PREFIXES})[A-Z][0-9]{{5}}[A-Z]$")
 IFSC_REGEX = re.compile(r"^[A-Z]{4}0[A-Z0-9]{6}$")
 PIN_REGEX = re.compile(r"^[1-9][0-9]{5}$")
+MIN_TAXPAYER_DOB = date(1925, 1, 1)
+MAX_TAXPAYER_DOB = date(2008, 3, 31)
 
 
 class AssessmentYear(StrEnum):
@@ -116,8 +122,8 @@ class BankAccountInfo(BaseModel):
     @classmethod
     def validate_account_number(cls, value: str) -> str:
         cleaned = value.strip().replace(" ", "")
-        if not cleaned.isalnum() or not (6 <= len(cleaned) <= 20):
-            raise ValueError("Bank account number must be 6-20 alphanumeric characters")
+        if not cleaned.isalnum() or not (6 <= len(cleaned) <= 20) or set(cleaned) == {"0"}:
+            raise ValueError("Bank account number must be 6-20 non-zero alphanumeric characters")
         return cleaned
 
 
@@ -143,6 +149,16 @@ class PersonalDetails(BaseModel):
         if not PAN_REGEX.match(cleaned):
             raise ValueError(f"Invalid PAN format: {value!r} (expected ABCDE1234F)")
         return cleaned
+
+    @field_validator("dob")
+    @classmethod
+    def validate_dob(cls, value: date) -> date:
+        if not (MIN_TAXPAYER_DOB <= value <= MAX_TAXPAYER_DOB):
+            raise ValueError(
+                f"Invalid DOB {value.isoformat()}: must be between {MIN_TAXPAYER_DOB.isoformat()} "
+                f"and {MAX_TAXPAYER_DOB.isoformat()}"
+            )
+        return value
 
     @property
     def full_name(self) -> str:

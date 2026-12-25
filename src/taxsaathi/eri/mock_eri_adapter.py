@@ -12,6 +12,7 @@ from taxsaathi.config import Settings, get_settings
 from taxsaathi.core.itr4_builder import ITR4SchemaBuilder
 from taxsaathi.core.models import ITR4FilingInput
 from taxsaathi.eri.gateway import ERIGateway, ERIResult
+from taxsaathi.eri.json_export_adapter import purge_expired_exports
 from taxsaathi.eri.mock_eri_router import (
     AddClientRequest,
     EVerifyRequest,
@@ -38,6 +39,7 @@ class MockERIAdapter(ERIGateway):
         self.serializer = URLSafeTimedSerializer(self.settings.export_signing_secret, salt="taxsaathi-export")
 
     def process_return(self, filing: ITR4FilingInput, base_url: str | None = None) -> ERIResult:
+        purge_expired_exports(self.settings.exports_dir, self.settings.export_link_ttl_seconds)
         payload, calc = self.builder.build(filing)
 
         # Execute the 6 simulated official Type-2 ERI steps

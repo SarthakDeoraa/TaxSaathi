@@ -24,6 +24,14 @@ class AudioTranscriber:
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
+        self._gemini_client = None
+
+    def _get_gemini(self):
+        if self._gemini_client is None and self.settings.gemini_api_key:
+            from google import genai
+
+            self._gemini_client = genai.Client(api_key=self.settings.gemini_api_key)
+        return self._gemini_client
 
     def transcribe(
         self,
@@ -40,10 +48,9 @@ class AudioTranscriber:
         resolved_mime = resolved_mime.split(";")[0].strip()
 
         try:
-            from google import genai
             from google.genai import types
 
-            client = genai.Client(api_key=self.settings.gemini_api_key)
+            client = self._get_gemini()
             resp = client.models.generate_content(
                 model=self.settings.gemini_model,
                 contents=[

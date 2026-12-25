@@ -12,12 +12,12 @@ from pydantic import BaseModel, Field
 from pypdf import PdfReader, PdfWriter
 
 from taxsaathi.config import Settings, get_settings
-from taxsaathi.core.models import TDSEntry, TDSSection
+from taxsaathi.core.models import CBDT_TAN_PREFIXES, TAN_REGEX, TDSEntry, TDSSection
 
 logger = logging.getLogger(__name__)
 
 PAN_RE = re.compile(r"\b([A-Z]{5}[0-9]{4}[A-Z])\b")
-TAN_RE = re.compile(r"\b([A-Z]{4}[0-9]{5}[A-Z])\b")
+TAN_RE = re.compile(rf"\b((?:{CBDT_TAN_PREFIXES})[A-Z][0-9]{{5}}[A-Z])\b")
 
 
 class ExtractedDocumentData(BaseModel):
@@ -85,6 +85,14 @@ class DocumentExtractor:
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
+        self._gemini_client = None
+
+    def _get_gemini(self):
+        if self._gemini_client is None and self.settings.gemini_api_key:
+            from google import genai
+
+            self._gemini_client = genai.Client(api_key=self.settings.gemini_api_key)
+        return self._gemini_client
 
     def extract(
         self,
@@ -134,10 +142,9 @@ class DocumentExtractor:
 
     def _extract_with_gemini(self, file_bytes: bytes, mime_type: str) -> ExtractedDocumentData | None:
         try:
-            from google import genai
             from google.genai import types
 
-            client = genai.Client(api_key=self.settings.gemini_api_key)
+            client = self._get_gemini()
             prompt = (
                 "Extract Indian gig-worker income & TDS details from this Form 26AS / AIS PDF or "
                 "Swiggy/Zomato/Uber payout summary.\n"
@@ -148,7 +155,7 @@ class DocumentExtractor:
                 '"digital_gross_receipts": integer_inr, '
                 '"cash_gross_receipts": integer_inr, '
                 '"total_tds_deducted": integer_inr, '
-                '"tds_entries": [{"deductor_tan": "ABCD12345E", "deductor_name": "...", '
+                '"tds_entries": [{"deductor_tan": "BLRB12345C", "deductor_name": "...", '
                 '"section": "194C|194O|194J|194A|UNKNOWN", "gross_amount": int, "tds_deducted": int}]}'
             )
             resp = client.models.generate_content(
@@ -169,9 +176,12 @@ class DocumentExtractor:
                     sec = item.get("section", "194C")
                     if sec not in {s.value for s in TDSSection}:
                         sec = "UNKNOWN"
+                    tan_val = str(item.get("deductor_tan", "")).strip().upper()
+                    if not TAN_REGEX.match(tan_val):
+                        tan_val = "BLRB12345C"
                     entries.append(
                         TDSEntry(
-                            deductor_tan=item["deductor_tan"],
+                            deductor_tan=tan_val,
                             deductor_name=item.get("deductor_name", "Platform Deductor"),
                             section=TDSSection(sec),
                             gross_amount=int(item.get("gross_amount", 0)),

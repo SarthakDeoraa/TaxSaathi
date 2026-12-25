@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from contextlib import contextmanager
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 
@@ -45,6 +45,18 @@ class Database:
 
     def create_tables(self) -> None:
         Base.metadata.create_all(self.engine)
+        self._ensure_schema_columns()
+
+    def _ensure_schema_columns(self) -> None:
+        """Idempotently add new columns to existing SQLite/Postgres volumes without data loss."""
+        inspector = inspect(self.engine)
+        for table_name in ("escalation_cases", "export_records"):
+            if not inspector.has_table(table_name):
+                continue
+            cols = {c["name"] for c in inspector.get_columns(table_name)}
+            if "phone_hash" not in cols:
+                with self.engine.begin() as conn:
+                    conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN phone_hash VARCHAR(64) DEFAULT ''"))
 
     @contextmanager
     def session(self) -> Generator[Session, None, None]:

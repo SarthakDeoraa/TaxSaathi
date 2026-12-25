@@ -6,7 +6,7 @@ services:
       - path: .env
         required: false
     ports:
-      - "8000:8000"
+      - "${BIND_HOST:-127.0.0.1}:8000:8000"
     volumes:
       - taxsaathi_data:/app/data
     restart: unless-stopped

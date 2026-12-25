@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import secrets
+import threading
+import time
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
@@ -24,8 +29,42 @@ templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 web_router = APIRouter(tags=["Dashboard & Simulator"])
 
 
+class SlidingWindowRateLimiter:
+    """Bounded in-memory per-IP sliding-window rate limiter."""
+
+    def __init__(self, max_keys: int = 2048) -> None:
+        self._max_keys = max_keys
+        self._lock = threading.Lock()
+        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
+
+    def allow(self, key: str, limit: int, window_seconds: float = 60.0) -> bool:
+        if limit <= 0:
+            return True
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                if len(self._buckets) >= self._max_keys:
+                    self._buckets.popitem(last=False)
+                bucket = deque()
+                self._buckets[key] = bucket
+            else:
+                self._buckets.move_to_end(key)
+
+            while bucket and bucket[0] < cutoff:
+                bucket.popleft()
+            if len(bucket) >= limit:
+                return False
+            bucket.append(now)
+            return True
+
+
+_simulator_limiter = SlidingWindowRateLimiter()
+
+
 def require_dashboard_auth(request: Request) -> None:
-    """Enforce HTTP Basic Auth on /dashboard when DASHBOARD_PASSWORD is set in .env."""
+    """Enforce HTTP Basic Auth on admin/simulator endpoints when DASHBOARD_PASSWORD is set."""
     settings = request.app.state.settings
     expected_pw = settings.dashboard_password.strip()
     if not expected_pw:
@@ -48,12 +87,44 @@ def require_dashboard_auth(request: Request) -> None:
     )
 
 
-@web_router.get("/", response_class=RedirectResponse)
-def root_redirect() -> RedirectResponse:
+def require_simulator_enabled(request: Request) -> None:
+    """Disable browser simulator endpoints when ENABLE_SIMULATOR=false."""
+    if not request.app.state.settings.enable_simulator:
+        raise HTTPException(status_code=404, detail="Simulator is disabled in this environment")
+
+
+def verify_same_origin(request: Request) -> None:
+    """Basic CSRF Origin/Referer check for state-changing dashboard form POSTs."""
+    origin_or_ref = request.headers.get("origin") or request.headers.get("referer")
+    if not origin_or_ref:
+        return
+    parsed = urlparse(origin_or_ref)
+    source_host = (parsed.netloc or "").lower()
+    expected_hosts = {
+        (request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower(),
+        (request.headers.get("host") or "").split(",")[0].strip().lower(),
+        (request.url.netloc or "").lower(),
+    }
+    pub = request.app.state.settings.public_base_url.strip()
+    if pub:
+        expected_hosts.add(urlparse(pub).netloc.lower())
+    expected_hosts.discard("")
+    if source_host and expected_hosts and source_host not in expected_hosts:
+        raise HTTPException(status_code=403, detail="Cross-origin dashboard POST rejected")
+
+
+@web_router.get("/")
+def root_redirect(request: Request) -> Response:
+    if not request.app.state.settings.enable_simulator:
+        return JSONResponse({"service": "TaxSaathi", "status": "ok", "dashboard": "/dashboard"})
     return RedirectResponse(url="/simulator")
 
 
-@web_router.get("/simulator", response_class=HTMLResponse)
+@web_router.get(
+    "/simulator",
+    response_class=HTMLResponse,
+    dependencies=[Depends(require_simulator_enabled), Depends(require_dashboard_auth)],
+)
 def simulator_page(request: Request) -> HTMLResponse:
     settings = request.app.state.settings
     return templates.TemplateResponse(
@@ -66,7 +137,10 @@ def simulator_page(request: Request) -> HTMLResponse:
     )
 
 
-@web_router.post("/simulator/send")
+@web_router.post(
+    "/simulator/send",
+    dependencies=[Depends(require_simulator_enabled), Depends(require_dashboard_auth)],
+)
 async def simulator_send(
     request: Request,
     phone_number: Annotated[str, Form()] = "919876543210",
@@ -74,17 +148,33 @@ async def simulator_send(
     button_id: Annotated[str, Form()] = "",
     file: Annotated[UploadFile | None, File()] = None,
 ) -> JSONResponse:
+    settings = request.app.state.settings
+    client_ip = (
+        (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        or (request.client.host if request.client else "unknown")
+    )
+    if not _simulator_limiter.allow(client_ip, settings.rate_limit_per_minute):
+        raise HTTPException(status_code=429, detail="Too many simulator requests; please wait a moment")
+
     orchestrator = request.app.state.orchestrator
     media_bytes = None
     media_mime = None
     media_filename = None
 
     if file is not None and file.filename:
-        media_bytes = await file.read()
+        max_bytes = settings.max_upload_bytes
+        chunk = await file.read(max_bytes + 1)
+        if len(chunk) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File exceeds maximum allowed size of {max_bytes // (1024 * 1024)} MB",
+            )
+        media_bytes = chunk
         media_mime = file.content_type or "application/pdf"
         media_filename = file.filename
 
-    reply = orchestrator.handle_message(
+    reply = await asyncio.to_thread(
+        orchestrator.handle_message,
         IncomingMessage(
             phone_number=phone_number,
             text=text,
@@ -93,7 +183,7 @@ async def simulator_send(
             media_mime_type=media_mime,
             media_filename=media_filename,
             request_base_url=resolve_request_base_url(request),
-        )
+        ),
     )
     return JSONResponse(
         {
@@ -151,7 +241,7 @@ def admin_dashboard(request: Request) -> HTMLResponse:
             for e in raw_exports
         ]
 
-    return templates.TemplateResponse(
+    resp = templates.TemplateResponse(
         request=request,
         name="dashboard.html",
         context={
@@ -161,9 +251,15 @@ def admin_dashboard(request: Request) -> HTMLResponse:
             "exports": exports_view,
         },
     )
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
 
 
-@web_router.post("/dashboard/escalations/{case_id}/resolve", dependencies=[Depends(require_dashboard_auth)])
+@web_router.post(
+    "/dashboard/escalations/{case_id}/resolve",
+    dependencies=[Depends(require_dashboard_auth), Depends(verify_same_origin)],
+)
 def resolve_escalation(
     request: Request,
     case_id: int,
@@ -204,5 +300,9 @@ def download_signed_export(request: Request, token: str, filename: str) -> FileR
         path=str(file_path),
         media_type=media_type,
         filename=filename,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+        },
     )

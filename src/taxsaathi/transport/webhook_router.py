@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
+import re
+import secrets
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
+from sqlalchemy.exc import IntegrityError
 
 from taxsaathi.db.models import ProcessedWebhook
 from taxsaathi.fsm.orchestrator import IncomingMessage
@@ -17,24 +21,75 @@ logger = logging.getLogger(__name__)
 
 webhook_router = APIRouter(tags=["WhatsApp Webhook"])
 
+HOST_PORT_RE = re.compile(r"^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*(?::[0-9]{1,5})?$")
+DEFAULT_ALLOWED_HOST_SUFFIXES = (
+    "localhost",
+    "127.0.0.1",
+    "testserver",
+    ".trycloudflare.com",
+    ".onrender.com",
+)
 
-def verify_meta_signature(raw_body: bytes, signature_header: str | None, app_secret: str) -> bool:
-    """Verify X-Hub-Signature-256 HMAC-SHA256 over raw request bytes."""
+
+def verify_meta_signature(
+    raw_body: bytes,
+    signature_header: str | None,
+    app_secret: str,
+    *,
+    allow_unsigned: bool = False,
+) -> bool:
+    """Verify X-Hub-Signature-256 HMAC-SHA256 over raw request bytes (fails closed by default)."""
     if not app_secret:
-        return True  # Allow local unsigned testing only when WHATSAPP_APP_SECRET is empty
+        return allow_unsigned
     if not signature_header or not signature_header.startswith("sha256="):
         return False
     expected = "sha256=" + hmac.new(app_secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
     return hmac.compare_digest(signature_header, expected)
 
 
+def _is_allowed_host(host: str, allowed_suffixes: tuple[str, ...]) -> bool:
+    if not host or not HOST_PORT_RE.match(host):
+        return False
+    hostname = host.split(":", 1)[0].lower()
+    for suffix in allowed_suffixes:
+        s = suffix.lower().strip()
+        if not s:
+            continue
+        if s.startswith("."):
+            if hostname.endswith(s) and len(hostname) > len(s):
+                return True
+        elif hostname == s:
+            return True
+    return False
+
+
 def resolve_request_base_url(request: Request) -> str:
-    """Resolve live public base URL from Cloudflare/Render proxy headers or request.base_url."""
-    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme).split(",")[0].strip()
-    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc).split(",")[0].strip()
-    if host:
-        return f"{proto}://{host}".rstrip("/")
-    return str(request.base_url).rstrip("/")
+    """Resolve live public base URL from explicit config or validated Cloudflare/Render proxy headers."""
+    settings = getattr(request.app.state, "settings", None)
+    if settings and settings.public_base_url.strip():
+        return settings.public_base_url.strip().rstrip("/")
+
+    allowed_suffixes = (
+        tuple(settings.allowed_host_suffixes)
+        if settings and getattr(settings, "allowed_host_suffixes", None)
+        else DEFAULT_ALLOWED_HOST_SUFFIXES
+    )
+
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme).split(",")[0].strip().lower()
+    if proto not in {"http", "https"}:
+        proto = "http"
+
+    raw_host = (
+        request.headers.get("x-forwarded-host")
+        or request.headers.get("host")
+        or request.url.netloc
+    ).split(",")[0].strip()
+
+    if _is_allowed_host(raw_host, allowed_suffixes):
+        return f"{proto}://{raw_host}".rstrip("/")
+
+    logger.warning("Rejected untrusted Host/X-Forwarded-Host header: %r", raw_host[:80])
+    return "http://localhost:8000"
 
 
 async def _process_single_whatsapp_message(
@@ -79,7 +134,8 @@ async def _process_single_whatsapp_message(
                 if downloaded:
                     media_bytes, media_mime = downloaded
 
-        reply = orchestrator.handle_message(
+        reply = await asyncio.to_thread(
+            orchestrator.handle_message,
             IncomingMessage(
                 phone_number=sender,
                 text=text,
@@ -88,7 +144,7 @@ async def _process_single_whatsapp_message(
                 media_mime_type=media_mime,
                 media_filename=media_filename,
                 request_base_url=request_base_url,
-            )
+            ),
         )
         await wa_client.send_bot_reply(to=sender, reply=reply)
     except Exception:
@@ -110,7 +166,8 @@ def verify_webhook(
     hub_challenge: str | None = Query(default=None, alias="hub.challenge"),
 ) -> PlainTextResponse:
     settings = request.app.state.settings
-    if hub_mode == "subscribe" and hub_verify_token == settings.whatsapp_verify_token and hub_challenge:
+    token_ok = bool(hub_verify_token) and secrets.compare_digest(hub_verify_token, settings.whatsapp_verify_token)
+    if hub_mode == "subscribe" and token_ok and hub_challenge:
         return PlainTextResponse(content=hub_challenge, status_code=200)
     raise HTTPException(status_code=403, detail="Webhook verification failed")
 
@@ -122,7 +179,12 @@ async def receive_webhook(request: Request, background_tasks: BackgroundTasks) -
     raw_body = await request.body()
     signature = request.headers.get("X-Hub-Signature-256")
 
-    if not verify_meta_signature(raw_body, signature, settings.whatsapp_app_secret):
+    if not verify_meta_signature(
+        raw_body,
+        signature,
+        settings.whatsapp_app_secret,
+        allow_unsigned=settings.allow_unsigned_webhooks,
+    ):
         raise HTTPException(status_code=403, detail="Invalid X-Hub-Signature-256 signature")
 
     payload = await request.json()
@@ -136,11 +198,15 @@ async def receive_webhook(request: Request, background_tasks: BackgroundTasks) -
             for msg in value.get("messages", []):
                 wamid = msg.get("id", "")
                 if wamid:
-                    with db.session() as db_sess:
-                        if db_sess.get(ProcessedWebhook, wamid) is not None:
-                            logger.info("Ignoring duplicate webhook wamid=%s", wamid)
-                            continue
-                        db_sess.add(ProcessedWebhook(wamid=wamid))
+                    try:
+                        with db.session() as db_sess:
+                            if db_sess.get(ProcessedWebhook, wamid) is not None:
+                                logger.info("Ignoring duplicate webhook wamid=%s", wamid)
+                                continue
+                            db_sess.add(ProcessedWebhook(wamid=wamid))
+                    except IntegrityError:
+                        logger.info("Ignoring concurrent duplicate webhook wamid=%s", wamid)
+                        continue
 
                 background_tasks.add_task(
                     _process_single_whatsapp_message,

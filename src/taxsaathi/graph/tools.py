@@ -11,6 +11,8 @@ from taxsaathi.core.calculator import TaxCalculator
 from taxsaathi.core.guardrails import GuardrailEvaluator
 from taxsaathi.core.models import (
     IFSC_REGEX,
+    MAX_TAXPAYER_DOB,
+    MIN_TAXPAYER_DOB,
     PAN_REGEX,
     PIN_REGEX,
     TAN_REGEX,
@@ -59,8 +61,60 @@ PIN_PREFIX_TO_ITD_STATE = {
 }
 
 
+# 3-digit PIN prefix overrides for UTs and smaller states (verified against official CBDT StateCode enum)
+PIN_PREFIX3_TO_ITD_STATE = {
+    "160": "06",  # Chandigarh
+    "194": "37",  # Ladakh
+    "244": "34", "245": "34", "246": "34", "247": "34", "248": "34", "249": "34",  # Uttarakhand
+    "262": "34", "263": "34",  # Uttarakhand
+    "396": "07",  # Dadra & Nagar Haveli / Daman & Diu
+    "403": "10",  # Goa
+    "605": "25",  # Puducherry
+    "682": "17",  # Lakshadweep
+    "737": "28",  # Sikkim
+    "744": "01",  # Andaman & Nicobar Islands
+    "790": "03", "791": "03", "792": "03",  # Arunachal Pradesh
+    "793": "21", "794": "21",  # Meghalaya
+    "795": "20",  # Manipur
+    "796": "22",  # Mizoram
+    "797": "23", "798": "23",  # Nagaland
+    "799": "30",  # Tripura
+}
+
+
 def resolve_state_code(pin_code: str) -> str:
-    return PIN_PREFIX_TO_ITD_STATE.get(pin_code[:2], "19")
+    cleaned = pin_code.strip()
+    if len(cleaned) >= 3 and cleaned[:3] in PIN_PREFIX3_TO_ITD_STATE:
+        return PIN_PREFIX3_TO_ITD_STATE[cleaned[:3]]
+    return PIN_PREFIX_TO_ITD_STATE.get(cleaned[:2], "19")
+
+
+def sync_tds_entries(data: dict[str, Any], *, force_rebuild: bool = False) -> None:
+    """Keep data['tds_entries'] synchronized with latest gross, TDS, platform, and TAN; omit phantom 0-TDS rows."""
+    gross = int(data.get("digital_gross_receipts") or 0)
+    tds = int(data.get("total_tds_deducted") or 0)
+    existing = data.get("tds_entries") or []
+
+    if tds <= 0:
+        if force_rebuild or not existing or all(int(e.get("tds_deducted", 0)) == 0 for e in existing):
+            data["tds_entries"] = []
+        return
+
+    if not force_rebuild and existing and sum(int(e.get("tds_deducted", 0)) for e in existing) == tds:
+        return
+
+    tan = str(data.get("deductor_tan") or "BLRB12345C").strip().upper()
+    if not TAN_REGEX.match(tan):
+        tan = "BLRB12345C"
+    data["tds_entries"] = [
+        TDSEntry(
+            deductor_tan=tan,
+            deductor_name=data.get("platform_name", "Gig Platform"),
+            section=TDSSection.SEC_194C,
+            gross_amount=gross,
+            tds_deducted=tds,
+        ).model_dump(mode="json")
+    ]
 
 
 REQUIRED_JSON_FIELDS = (
@@ -361,8 +415,14 @@ class DeterministicToolExecutor:
                 dob_str = f"{yyyy}-{mm}-{dd}"
             try:
                 parsed_dob = date.fromisoformat(dob_str)
-                data["dob"] = parsed_dob.isoformat()
-                saved["dob"] = data["dob"]
+                if not (MIN_TAXPAYER_DOB <= parsed_dob <= MAX_TAXPAYER_DOB):
+                    errors.append(
+                        f"DOB '{dob_raw}' is outside the valid adult taxpayer range "
+                        f"({MIN_TAXPAYER_DOB.isoformat()} to {MAX_TAXPAYER_DOB.isoformat()})."
+                    )
+                else:
+                    data["dob"] = parsed_dob.isoformat()
+                    saved["dob"] = data["dob"]
             except ValueError:
                 errors.append(f"Invalid DOB '{dob_raw}'. Please confirm day, month, and year of birth.")
 
@@ -376,11 +436,11 @@ class DeterministicToolExecutor:
 
         if acct_raw := args.get("account_number"):
             acct = re.sub(r"\s+", "", str(acct_raw))
-            if acct.isalnum() and 6 <= len(acct) <= 20:
+            if acct.isalnum() and 6 <= len(acct) <= 20 and set(acct) != {"0"}:
                 data["account_number"] = acct
                 saved["account_number"] = f"XXXX{acct[-4:]}"
             else:
-                errors.append("Bank account number must be 6–20 digits/alphanumeric characters.")
+                errors.append("Bank account number must be 6–20 non-zero digits/alphanumeric characters.")
 
         if pin_raw := args.get("pin_code"):
             pin = str(pin_raw).strip()
@@ -412,7 +472,12 @@ class DeterministicToolExecutor:
                 data["deductor_tan"] = tan
                 saved["deductor_tan"] = tan
             else:
-                errors.append(f"Invalid TAN '{tan_raw}' (expected 4 letters + 5 digits + 1 letter).")
+                errors.append(
+                    f"Invalid TAN '{tan_raw}' (must start with a valid ITD city code like BLR, MUM, DEL, HYD + 1 letter + 5 digits + 1 letter)."
+                )
+
+        if any(k in saved for k in ("digital_gross_receipts", "total_tds_deducted", "platform_name", "deductor_tan")):
+            sync_tds_entries(data, force_rebuild=True)
 
         missing = compute_missing_fields(data)
         return {
@@ -436,18 +501,9 @@ class DeterministicToolExecutor:
         if gross <= 0 and cash <= 0:
             return {"error": "Ask the rider for their annual earnings first before computing tax."}
 
-        # Ensure TDS entry exists for diagnostics
-        if not data.get("tds_entries"):
-            data["tds_entries"] = [
-                TDSEntry(
-                    deductor_tan="BLRB12345C",
-                    deductor_name=data.get("platform_name", "Gig Platform"),
-                    section=TDSSection.SEC_194C,
-                    gross_amount=gross,
-                    tds_deducted=tds,
-                ).model_dump(mode="json")
-            ]
-        entries = [TDSEntry(**e) for e in data["tds_entries"]]
+        # Keep TDS entries synced for diagnostics (empty when total_tds_deducted == 0)
+        sync_tds_entries(data)
+        entries = [TDSEntry(**e) for e in data.get("tds_entries", [])]
         diag = TDSClassifier.diagnose(entries)
 
         wants_exp = bool(args.get("wants_actual_expenses", data.get("wants_actual_expenses", False)))
@@ -478,6 +534,7 @@ class DeterministicToolExecutor:
             with self.db.session() as db_sess:
                 db_sess.add(
                     EscalationCase(
+                        phone_hash=hash_phone(phone),
                         phone_masked=mask_phone(phone),
                         case_type="ITR3_COMPLEX",
                         summary="; ".join(guardrail.reasons),
@@ -519,6 +576,7 @@ class DeterministicToolExecutor:
             with self.db.session() as db_sess:
                 db_sess.add(
                     EscalationCase(
+                        phone_hash=hash_phone(phone),
                         phone_masked=mask_phone(phone),
                         case_type="TAX_DOUBT",
                         summary=f"Unanswered doubt: {query[:180]}",
@@ -588,17 +646,8 @@ class DeterministicToolExecutor:
                 "reasons": guardrail.reasons,
             }
 
-        if not data.get("tds_entries"):
-            data["tds_entries"] = [
-                TDSEntry(
-                    deductor_tan=data.get("deductor_tan", "BLRB12345C"),
-                    deductor_name=data.get("platform_name", "Gig Platform"),
-                    section=TDSSection.SEC_194C,
-                    gross_amount=gross,
-                    tds_deducted=tds,
-                ).model_dump(mode="json")
-            ]
-        entries = [TDSEntry(**e) for e in data["tds_entries"]]
+        sync_tds_entries(data)
+        entries = [TDSEntry(**e) for e in data.get("tds_entries", [])]
         biz_code_val = data.get("business_code", BusinessNatureCode.COURIER_DELIVERY.value)
 
         filing = ITR4FilingInput(
@@ -643,6 +692,7 @@ class DeterministicToolExecutor:
             db_sess.add(
                 ExportRecord(
                     token=result.export_token or f"tok-{phone}",
+                    phone_hash=hash_phone(phone),
                     phone_masked=mask_phone(phone),
                     pan_masked=filing.personal.masked_pan,
                     assessment_year=filing.assessment_year.value,
@@ -689,6 +739,7 @@ class DeterministicToolExecutor:
         with self.db.session() as db_sess:
             db_sess.add(
                 EscalationCase(
+                    phone_hash=hash_phone(phone),
                     phone_masked=mask_phone(phone),
                     case_type=case_type,
                     summary=reason[:250],
@@ -721,6 +772,7 @@ class DeterministicToolExecutor:
             with self.db.session() as db_sess:
                 db_sess.add(
                     EscalationCase(
+                        phone_hash=hash_phone(phone),
                         phone_masked=mask_phone(phone),
                         case_type="AIS_MISMATCH",
                         summary=f"App ₹{app_total:,} vs AIS/26AS ₹{ais_total:,} ({rec.difference_pct:.1f}% gap)",
@@ -738,8 +790,15 @@ class DeterministicToolExecutor:
         side_effects: dict[str, Any],
     ) -> dict[str, Any]:
         opt_in = bool(args.get("opt_in", True))
-        if opt_in:
-            with self.db.session() as db_sess:
-                for r_type in ("30_day_everify", "refund_15_45_day", "july_31_deadline"):
+        with self.db.session() as db_sess:
+            for r_type in ("30_day_everify", "refund_15_45_day", "july_31_deadline"):
+                existing = (
+                    db_sess.query(ReminderOptIn)
+                    .filter(ReminderOptIn.phone_number == phone, ReminderOptIn.reminder_type == r_type)
+                    .first()
+                )
+                if existing is not None:
+                    existing.active = opt_in
+                elif opt_in:
                     db_sess.add(ReminderOptIn(phone_number=phone, reminder_type=r_type, active=True))
         return {"reminders_active": opt_in}

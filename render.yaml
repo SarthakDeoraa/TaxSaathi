@@ -24,5 +24,9 @@ services:
         sync: false
       - key: EXPORT_SIGNING_SECRET
         generateValue: true
+      - key: DASHBOARD_PASSWORD
+        generateValue: true
+      - key: ENABLE_SIMULATOR
+        value: "false"
       - key: PUBLIC_BASE_URL
         sync: false

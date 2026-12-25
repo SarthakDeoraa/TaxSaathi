@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
+from collections import OrderedDict
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -29,7 +31,6 @@ from taxsaathi.core.models import (
     TaxComputationInput,
     TaxpayerProfileFlags,
     TDSEntry,
-    TDSSection,
 )
 from taxsaathi.core.tds_classifier import TDSClassifier
 from taxsaathi.db.database import Database
@@ -62,6 +63,7 @@ from taxsaathi.graph.tools import (
     compute_missing_fields,
     derive_fsm_stage,
     resolve_state_code,
+    sync_tds_entries,
 )
 from taxsaathi.rag.retriever import TaxKnowledgeRAG
 from taxsaathi.transport.privacy import hash_phone, mask_pan, mask_phone, sanitize_for_lockscreen
@@ -125,6 +127,8 @@ class TaxSaathiGraphRunner:
         self.eri_gateway = eri_gateway or get_eri_gateway(settings=self.settings)
         self.tool_executor = DeterministicToolExecutor(db=self.db, rag=self.rag, eri_gateway=self.eri_gateway)
         self.media_store = EphemeralMediaStore()
+        self._locks_guard = threading.Lock()
+        self._phone_locks: OrderedDict[str, threading.Lock] = OrderedDict()
 
         ckpt_path = self.settings.checkpoint_db_path
         if ckpt_path != ":memory:":
@@ -207,6 +211,22 @@ class TaxSaathiGraphRunner:
 
         return workflow.compile(checkpointer=self.checkpointer)
 
+    def _get_phone_lock(self, phone: str) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._phone_locks.get(phone)
+            if lock is None:
+                if len(self._phone_locks) >= 1024:
+                    # Evict oldest unlocked entry
+                    for k, v in list(self._phone_locks.items()):
+                        if not v.locked():
+                            self._phone_locks.pop(k, None)
+                            break
+                lock = threading.Lock()
+                self._phone_locks[phone] = lock
+            else:
+                self._phone_locks.move_to_end(phone)
+            return lock
+
     def invoke_turn(
         self,
         phone_number: str,
@@ -217,53 +237,56 @@ class TaxSaathiGraphRunner:
         media_filename: str | None = None,
         request_base_url: str | None = None,
     ) -> dict[str, Any]:
-        """Run one conversational turn for a rider thread_id and handle post-graph DELETE cleanup."""
+        """Run one conversational turn for a rider thread_id (serialized per phone) and handle DELETE cleanup."""
         phone = re.sub(r"\D", "", phone_number) or phone_number.strip()
-        media_ref_id = None
-        if media_bytes and media_mime_type:
-            media_ref_id = self.media_store.put(media_bytes, media_mime_type, media_filename)
+        phone_lock = self._get_phone_lock(phone)
 
-        brain_run_id = self.media_store.create_scratchpad()
-        llm_calls_before = self.llm_client.total_calls
-        turn_input: TaxSaathiState = {
-            "phone_number": phone,
-            "incoming_text": (text or "").strip(),
-            "button_id": button_id,
-            "media_ref_id": media_ref_id,
-            "brain_run_id": brain_run_id,
-            "request_base_url": request_base_url,
-            "has_doc_media": False,
-            "extracted_doc": None,
-            "intent": MessageIntent.FLOW_INPUT.value,
-            "extracted_slots": {},
-            "brain_next_action": "final_reply",
-            "llm_calls_this_turn": 0,
-            "reply_text": "",
-            "reply_buttons": [],
-            "document_url": None,
-            "document_filename": None,
-            "json_download_url": None,
-            "pdf_download_url": None,
-            "reply_metadata": {},
-        }
+        with phone_lock:
+            media_ref_id = None
+            if media_bytes and media_mime_type:
+                media_ref_id = self.media_store.put(media_bytes, media_mime_type, media_filename)
 
-        config = {"configurable": {"thread_id": phone}}
-        try:
-            result: dict[str, Any] = self.graph.invoke(turn_input, config=config)
-        finally:
-            self.media_store.pop_scratchpad(brain_run_id)
+            brain_run_id = self.media_store.create_scratchpad()
+            llm_calls_before = self.llm_client.total_calls
+            turn_input: TaxSaathiState = {
+                "phone_number": phone,
+                "incoming_text": (text or "").strip(),
+                "button_id": button_id,
+                "media_ref_id": media_ref_id,
+                "brain_run_id": brain_run_id,
+                "request_base_url": request_base_url,
+                "has_doc_media": False,
+                "extracted_doc": None,
+                "intent": MessageIntent.FLOW_INPUT.value,
+                "extracted_slots": {},
+                "brain_next_action": "final_reply",
+                "llm_calls_this_turn": 0,
+                "reply_text": "",
+                "reply_buttons": [],
+                "document_url": None,
+                "document_filename": None,
+                "json_download_url": None,
+                "pdf_download_url": None,
+                "reply_metadata": {},
+            }
 
-        llm_calls_delta = self.llm_client.total_calls - llm_calls_before
-        metadata = dict(result.get("reply_metadata") or {})
-        metadata["llm_calls_this_turn"] = llm_calls_delta
-        metadata["orchestrator"] = "langgraph"
-        metadata["mode"] = "gemini_brain" if self.llm_client.has_live_provider else "offline_deterministic"
-        result["reply_metadata"] = metadata
+            config = {"configurable": {"thread_id": phone}}
+            try:
+                result: dict[str, Any] = self.graph.invoke(turn_input, config=config)
+            finally:
+                self.media_store.pop_scratchpad(brain_run_id)
 
-        if result.get("intent") == MessageIntent.DELETE_DATA.value:
-            self.checkpointer.delete_thread(phone)
+            llm_calls_delta = self.llm_client.total_calls - llm_calls_before
+            metadata = dict(result.get("reply_metadata") or {})
+            metadata["llm_calls_this_turn"] = llm_calls_delta
+            metadata["orchestrator"] = "langgraph"
+            metadata["mode"] = "gemini_brain" if self.llm_client.has_live_provider else "offline_deterministic"
+            result["reply_metadata"] = metadata
 
-        return result
+            if result.get("intent") == MessageIntent.DELETE_DATA.value:
+                self.checkpointer.delete_thread(phone)
+
+            return result
 
     # ------------------------------------------------------------------
     # Entry & Routing
@@ -320,9 +343,10 @@ class TaxSaathiGraphRunner:
                 updates["has_doc_media"] = True
                 updates["extracted_doc"] = extracted.model_dump(mode="json")
         elif text and self.media_store.has_pending_pdf(phone):
-            # Rider may have replied with the PDF password / DOB to unlock the previously uploaded PDF
+            # Only treat concise non-question replies as a PDF password attempt; escape loop otherwise
+            looks_like_password = ("?" not in text) and (len(text.split()) <= 3)
             pending = self.media_store.pop_pending_pdf(phone)
-            if pending is not None:
+            if pending is not None and looks_like_password:
                 pw_token = text.strip().split()[-1]
                 extracted = self.document_extractor.extract(
                     pending.data,
@@ -333,8 +357,9 @@ class TaxSaathiGraphRunner:
                     known_dob=existing_data.get("dob"),
                 )
                 if extracted.needs_password:
-                    # Keep it pending for one more attempt if wrong password
-                    self.media_store.put_pending_pdf(phone, pending)
+                    pending.attempts += 1
+                    if pending.attempts < 2:
+                        self.media_store.put_pending_pdf(phone, pending)
                 updates["has_doc_media"] = True
                 updates["extracted_doc"] = extracted.model_dump(mode="json")
 
@@ -611,6 +636,7 @@ class TaxSaathiGraphRunner:
 
     def _delete_data_node(self, state: TaxSaathiState) -> dict[str, Any]:
         phone = state["phone_number"]
+        p_hash = hash_phone(phone)
         lang = state.get("language", "en")
         data = dict(state.get("collected_data") or {})
 
@@ -620,13 +646,22 @@ class TaxSaathiGraphRunner:
                 Path(p).unlink(missing_ok=True)
 
         with self.db.session() as db_sess:
+            # Unlink ALL export files ever generated by this rider and remove their ExportRecord rows
+            exports = db_sess.query(ExportRecord).filter(ExportRecord.phone_hash == p_hash).all()
+            for exp in exports:
+                for fp in (exp.json_path, exp.pdf_path):
+                    if fp and Path(fp).exists():
+                        Path(fp).unlink(missing_ok=True)
+                db_sess.delete(exp)
+
+            db_sess.query(EscalationCase).filter(EscalationCase.phone_hash == p_hash).delete()
             db_sess.query(ReminderOptIn).filter(ReminderOptIn.phone_number == phone).delete()
             existing = db_sess.get(UserSession, phone)
             if existing:
                 db_sess.delete(existing)
             db_sess.add(
                 AuditLog(
-                    phone_hash=hash_phone(phone),
+                    phone_hash=p_hash,
                     event_type="DATA_DELETED",
                     state_before=state.get("fsm_state", ""),
                     state_after="DELETED",
@@ -671,6 +706,7 @@ class TaxSaathiGraphRunner:
             if rag_ans.escalate_to_ca:
                 db_sess.add(
                     EscalationCase(
+                        phone_hash=hash_phone(phone),
                         phone_masked=mask_phone(phone),
                         case_type="TAX_DOUBT",
                         summary=f"Unanswered doubt: {question[:180]}",
@@ -853,6 +889,7 @@ class TaxSaathiGraphRunner:
                 with self.db.session() as db_sess:
                     db_sess.add(
                         EscalationCase(
+                            phone_hash=hash_phone(phone),
                             phone_masked=mask_phone(phone),
                             case_type="ITR3_COMPLEX",
                             summary="; ".join(guardrail.reasons),
@@ -893,7 +930,15 @@ class TaxSaathiGraphRunner:
             if btn == "remind_yes" or low in {"yes", "y", "haan", "ha"}:
                 with self.db.session() as db_sess:
                     for r_type in ("30_day_everify", "refund_15_45_day", "july_31_deadline"):
-                        db_sess.add(ReminderOptIn(phone_number=phone, reminder_type=r_type, active=True))
+                        existing_rem = (
+                            db_sess.query(ReminderOptIn)
+                            .filter(ReminderOptIn.phone_number == phone, ReminderOptIn.reminder_type == r_type)
+                            .first()
+                        )
+                        if existing_rem is not None:
+                            existing_rem.active = True
+                        else:
+                            db_sess.add(ReminderOptIn(phone_number=phone, reminder_type=r_type, active=True))
                 sub_step = SubStep.REMINDERS_COMPLETE
                 reply_text = "Reminders Activated! We'll remind you about the 30-day e-Verify deadline and 15–45 day refund window."
             else:
@@ -949,17 +994,7 @@ class TaxSaathiGraphRunner:
 
     @staticmethod
     def _ensure_default_tds_entry(data: dict[str, Any]) -> None:
-        if data.get("tds_entries"):
-            return
-        data["tds_entries"] = [
-            TDSEntry(
-                deductor_tan="BLRB12345C",
-                deductor_name=data.get("platform_name", "Gig Platform"),
-                section=TDSSection.SEC_194C,
-                gross_amount=int(data.get("digital_gross_receipts", 0)),
-                tds_deducted=int(data.get("total_tds_deducted", 0)),
-            ).model_dump(mode="json")
-        ]
+        sync_tds_entries(data)
 
     @staticmethod
     def _prepare_stage_3(data: dict[str, Any], lang: str) -> tuple[FSMState, SubStep, str, list[QuickReplyButton]]:
@@ -1088,6 +1123,7 @@ class TaxSaathiGraphRunner:
             db_sess.add(
                 ExportRecord(
                     token=result.export_token or f"tok-{phone}",
+                    phone_hash=hash_phone(phone),
                     phone_masked=mask_phone(phone),
                     pan_masked=filing.personal.masked_pan,
                     assessment_year=filing.assessment_year.value,
@@ -1104,6 +1140,17 @@ class TaxSaathiGraphRunner:
         self, phone: str, fsm_state: str, sub_step: str, language: str,
         consent_given: bool, data: dict[str, Any], state_before: str,
     ) -> None:
+        # Minimize PII at rest in user_sessions: mask PAN, bank account, and Aadhaar
+        safe_data = dict(data)
+        if safe_data.get("pan"):
+            safe_data["pan"] = mask_pan(str(safe_data["pan"]))
+        if safe_data.get("account_number"):
+            acct = str(safe_data["account_number"])
+            safe_data["account_number"] = f"XXXX{acct[-4:]}" if len(acct) >= 4 else "XXXX"
+        if safe_data.get("aadhaar_no"):
+            aadh = str(safe_data["aadhaar_no"])
+            safe_data["aadhaar_no"] = f"XXXXXXXX{aadh[-4:]}" if len(aadh) >= 4 else "XXXXXXXXXXXX"
+
         with self.db.session() as db_sess:
             sess = db_sess.get(UserSession, phone)
             if sess is None:
@@ -1113,7 +1160,7 @@ class TaxSaathiGraphRunner:
             sess.sub_step = sub_step
             sess.language = language
             sess.consent_given = consent_given
-            sess.data_json = json.dumps(data)
+            sess.data_json = json.dumps(safe_data)
             db_sess.add(
                 AuditLog(
                     phone_hash=hash_phone(phone),
